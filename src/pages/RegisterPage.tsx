@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Info, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, Info, ShieldAlert } from 'lucide-react';
 import { useCasino } from '../context/CasinoContext';
 import { AVATAR_OPTIONS } from '../data/seedData';
 import { Chip3D } from '../components/Chip3D';
 
 export const RegisterPage: React.FC = () => {
-  const { registerPlayer, adminConfig, loginDemoPlayer } = useCasino();
+  const { registerPlayer, adminConfig, loginDemoPlayer, storageMode, supabaseSchemaWarning } = useCasino();
   const navigate = useNavigate();
 
   const [fullName, setFullName] = useState('');
@@ -16,23 +16,36 @@ export const RegisterPage: React.FC = () => {
   const [password, setPassword] = useState('');
   const [avatarId, setAvatarId] = useState(AVATAR_OPTIONS[0].id);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError('');
-    const res = registerPlayer({
-      fullName,
-      username,
-      email,
-      department,
-      password,
-      avatarId,
-    });
-    if (!res.ok) {
-      setError(res.error || 'Could not register player.');
-      return;
+    setNotice('');
+    setSubmitting(true);
+    try {
+      const res = await registerPlayer({
+        fullName,
+        username,
+        email,
+        department,
+        password,
+        avatarId,
+      });
+      if (!res.ok) {
+        setError(res.error || 'Could not register player.');
+        return;
+      }
+      if (res.notice) {
+        setNotice(res.notice);
+        return;
+      }
+      navigate('/dashboard');
+    } finally {
+      setSubmitting(false);
     }
-    navigate('/dashboard');
   };
 
   return (
@@ -58,17 +71,44 @@ export const RegisterPage: React.FC = () => {
             <Chip3D size={46} label="1K" spinning />
           </div>
 
-          <div className="rounded-xl bg-amber-500/10 border border-dotted border-amber-400/45 p-3.5 flex items-start gap-2.5 text-xs text-amber-200">
+          <div
+            className={`rounded-xl border border-dotted p-3.5 flex items-start gap-2.5 text-xs ${
+              storageMode === 'supabase'
+                ? 'bg-cyan-500/10 border-cyan-400/45 text-cyan-100'
+                : 'bg-amber-500/10 border-amber-400/45 text-amber-200'
+            }`}
+          >
             <Info className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              Demo Mode Notice: Accounts are stored locally in your browser using localStorage for hackathon testing and are not production authentication.
+              {storageMode === 'supabase'
+                ? 'Connected to Supabase Auth & PostgreSQL. Your Casino ID, virtual chip balance, and game records sync to your live database.'
+                : 'Demo Mode Notice: Accounts are stored locally in your browser using localStorage for hackathon testing and are not production authentication.'}
             </span>
           </div>
+
+          {supabaseSchemaWarning && (
+            <div className="rounded-xl bg-amber-500/15 border border-amber-400/50 p-3 flex items-start gap-2 text-xs text-amber-200">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{supabaseSchemaWarning}</span>
+            </div>
+          )}
 
           {error && (
             <div className="rounded-xl bg-rose-500/15 border border-rose-400/50 p-3 flex items-center gap-2 text-xs text-rose-200">
               <ShieldAlert className="w-4 h-4 shrink-0" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {notice && (
+            <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/50 p-3.5 flex items-start gap-2.5 text-xs text-emerald-200">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-1.5">
+                <p>{notice}</p>
+                <Link to="/login" className="inline-block font-semibold text-cyan-300 underline">
+                  Go to Sign In
+                </Link>
+              </div>
             </div>
           )}
 
@@ -130,11 +170,11 @@ export const RegisterPage: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">Password (min 4 chars)</label>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">Password (min 6 chars)</label>
               <input
                 type="password"
                 required
-                minLength={4}
+                minLength={6}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••"
@@ -171,9 +211,12 @@ export const RegisterPage: React.FC = () => {
             <div className="pt-2 flex flex-col sm:flex-row gap-3">
               <button
                 type="submit"
-                className="flex-1 py-2.5 px-5 rounded-xl font-semibold text-sm bg-cyan-400 text-[#050816] hover:bg-cyan-300 transition-colors"
+                disabled={submitting}
+                className="flex-1 py-2.5 px-5 rounded-xl font-semibold text-sm bg-cyan-400 text-[#050816] hover:bg-cyan-300 disabled:opacity-60 transition-colors"
               >
-                Register & Claim {adminConfig.startingChips.toLocaleString()} Chips
+                {submitting
+                  ? 'Creating Casino ID...'
+                  : `Register & Claim ${adminConfig.startingChips.toLocaleString()} Chips`}
               </button>
               <button
                 type="button"

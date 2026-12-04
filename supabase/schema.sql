@@ -484,6 +484,19 @@ create trigger trg_guard_protected_player_fields
   before update on public.players
   for each row execute function public.guard_protected_player_fields();
 
+-- Non-recursive helper to check admin flag safely inside RLS policies
+create or replace function public.is_current_user_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1 from public.players where id = auth.uid() and is_admin = true
+  );
+$$;
+
 -- ----------------------------------------------------------------------------
 -- 6. ROW LEVEL SECURITY (RLS)
 -- ----------------------------------------------------------------------------
@@ -503,8 +516,7 @@ alter table public.admin_config enable row level security;
 drop policy if exists "players_select_own_or_admin" on public.players;
 create policy "players_select_own_or_admin" on public.players
   for select using (
-    auth.uid() = id
-    or exists (select 1 from public.players ap where ap.id = auth.uid() and ap.is_admin = true)
+    auth.uid() = id or public.is_current_user_admin()
   );
 
 drop policy if exists "players_insert_own" on public.players;
@@ -543,18 +555,18 @@ create policy "achievements_read_all" on public.achievements for select using (t
 drop policy if exists "admin_config_read_all" on public.admin_config;
 create policy "admin_config_read_all" on public.admin_config for select using (true);
 
--- Admin write policies
+-- Admin write policies (using non-recursive helper)
 drop policy if exists "tables_admin_write" on public.casino_tables;
 create policy "tables_admin_write" on public.casino_tables
-  for all using (exists (select 1 from public.players ap where ap.id = auth.uid() and ap.is_admin = true));
+  for all using (public.is_current_user_admin());
 
 drop policy if exists "missions_admin_write" on public.missions;
 create policy "missions_admin_write" on public.missions
-  for all using (exists (select 1 from public.players ap where ap.id = auth.uid() and ap.is_admin = true));
+  for all using (public.is_current_user_admin());
 
 drop policy if exists "admin_config_admin_write" on public.admin_config;
 create policy "admin_config_admin_write" on public.admin_config
-  for all using (exists (select 1 from public.players ap where ap.id = auth.uid() and ap.is_admin = true));
+  for all using (public.is_current_user_admin());
 
 -- Mission claims & Achievements & Hire or Fire: player owns their rows
 drop policy if exists "mission_claims_own" on public.player_mission_claims;

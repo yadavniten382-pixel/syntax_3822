@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
+  AlertTriangle,
   Award,
   Briefcase,
   Crown,
@@ -66,6 +67,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     balance,
     mascotMood,
     chipFlyEvents,
+    supabaseSchemaWarning,
     logoutPlayer,
     loginDemoPlayer,
     lockBouncer,
@@ -81,8 +83,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     setMuted(next);
   };
 
-  const handleLogout = () => {
-    logoutPlayer();
+  const handleLogout = async () => {
+    await logoutPlayer();
     navigate('/');
   };
 
@@ -324,6 +326,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
         {/* Page Viewport */}
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          {supabaseSchemaWarning && (
+            <div className="mb-5 rounded-xl bg-amber-500/15 border border-amber-400/50 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-200">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+              <span>{supabaseSchemaWarning}</span>
+            </div>
+          )}
           {children}
         </main>
       </div>

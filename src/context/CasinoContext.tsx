@@ -9,6 +9,8 @@ import {
   INITIAL_TABLES,
 } from '../data/seedData';
 import { storageService, STORAGE_KEYS } from '../services/storageService';
+import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
+import { supabaseDataService, SupabaseLeaderboardRow } from '../services/supabaseDataService';
 import { walletService } from '../services/walletService';
 import {
   AdminConfig,
@@ -43,6 +45,12 @@ interface RegisterInput {
   avatarId: string;
 }
 
+interface AuthResult {
+  ok: boolean;
+  error?: string;
+  notice?: string;
+}
+
 interface CasinoContextValue {
   players: PlayerProfile[];
   currentPlayer: PlayerProfile | null;
@@ -66,10 +74,13 @@ interface CasinoContextValue {
   mascotMessage: string;
   inactivitySecondsLeft: number;
   chipFlyEvents: ChipFlyEvent[];
-  registerPlayer: (input: RegisterInput) => { ok: boolean; error?: string };
-  loginPlayer: (identifier: string, password: string) => { ok: boolean; error?: string };
+  storageMode: 'supabase' | 'local';
+  isLiveSupabaseSession: boolean;
+  supabaseSchemaWarning: string | null;
+  registerPlayer: (input: RegisterInput) => Promise<AuthResult>;
+  loginPlayer: (identifier: string, password: string) => Promise<AuthResult>;
   loginDemoPlayer: () => void;
-  logoutPlayer: () => void;
+  logoutPlayer: () => Promise<void>;
   deductWallet: (amount: number, reason: string, opKey?: string) => { ok: boolean; error?: string };
   creditWallet: (
     amount: number,
@@ -179,7 +190,19 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
   const [chipFlyEvents, setChipFlyEvents] = useState<ChipFlyEvent[]>([]);
 
-  // Mascot Mood State
+  // Live Supabase state overlays
+  const [sbPlayer, setSbPlayer] = useState<PlayerProfile | null>(null);
+  const [sbBalance, setSbBalance] = useState<number>(0);
+  const [sbTransactions, setSbTransactions] = useState<WalletTransaction[]>([]);
+  const [sbGameRecords, setSbGameRecords] = useState<GameRecord[]>([]);
+  const [sbClaimedMissions, setSbClaimedMissions] = useState<string[]>([]);
+  const [sbUnlockedAchievements, setSbUnlockedAchievements] = useState<string[]>([]);
+  const [sbHireOrFire, setSbHireOrFire] = useState<HireOrFireStats>({ wins: 0, losses: 0, bestScore: 0 });
+  const [sbMissions, setSbMissions] = useState<MissionDefinition[] | null>(null);
+  const [sbLeaderboard, setSbLeaderboard] = useState<SupabaseLeaderboardRow[] | null>(null);
+  const [supabaseSchemaWarning, setSupabaseSchemaWarning] = useState<string | null>(null);
+
+  // Mascot Mood & Bouncer State
   const [mascotMood, setMascotMood] = useState<MascotMood>('happy');
   const [mascotMessage, setMascotMessage] = useState<string>(MOOD_MESSAGES.happy[0]);
   const [inactivitySecondsLeft, setInactivitySecondsLeft] = useState<number>(15);
@@ -194,6 +217,163 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const countdownIntervalRef = useRef<number | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
 
+  const isLiveSupabaseSession = Boolean(isSupabaseConfigured && sbPlayer);
+  const storageMode: 'supabase' | 'local' = isSupabaseConfigured ? 'supabase' : 'local';
+
+  const refreshPublicSupabase = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    const res = await supabaseDataService.fetchPublicArena();
+    if (res.schemaError) {
+      setSupabaseSchemaWarning(res.schemaError);
+    } else {
+      setSupabaseSchemaWarning(null);
+    }
+    if (res.tables && res.tables.length > 0) setTables(res.tables);
+    if (res.missions && res.missions.length > 0) setSbMissions(res.missions);
+    if (res.adminConfig) setAdminConfig(res.adminConfig);
+    if (res.leaderboard) setSbLeaderboard(res.leaderboard);
+  }, []);
+
+  const hydrateSupabaseUser = useCallback(
+    async (
+      userId: string,
+      meta?: {
+        email?: string;
+        fullName?: string;
+        username?: string;
+        department?: string;
+        avatarId?: string;
+        casinoId?: string;
+      }
+    ) => {
+      const bundle = await supabaseDataService.ensureProfileAndFetchBundle(userId, meta);
+      if (bundle.error) {
+        setSupabaseSchemaWarning(bundle.error);
+        return null;
+      }
+      if (bundle.profile) {
+        setSbPlayer(bundle.profile);
+        setSbBalance(bundle.balance);
+        setSbTransactions(bundle.transactions);
+        setSbGameRecords(bundle.gameRecords);
+        setSbClaimedMissions(bundle.claimedMissionIds);
+        setSbUnlockedAchievements(bundle.unlockedAchievementIds);
+        setSbHireOrFire(bundle.hireOrFire);
+        await refreshPublicSupabase();
+      }
+      return bundle.profile;
+    },
+    [refreshPublicSupabase]
+  );
+
+  // Initialize Supabase public data & auth listener
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+
+    refreshPublicSupabase();
+
+    supabase.auth.getSession().then(({ data }) => {
+      const user = data.session?.user;
+      if (user) {
+        const md = (user.user_metadata || {}) as Record<string, string>;
+        hydrateSupabaseUser(user.id, {
+          email: user.email,
+          fullName: md.full_name,
+          username: md.username,
+          department: md.department,
+          avatarId: md.avatar_id,
+          casinoId: md.casino_id,
+        });
+      }
+    });
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user;
+      if (user) {
+        const md = (user.user_metadata || {}) as Record<string, string>;
+        hydrateSupabaseUser(user.id, {
+          email: user.email,
+          fullName: md.full_name,
+          username: md.username,
+          department: md.department,
+          avatarId: md.avatar_id,
+          casinoId: md.casino_id,
+        });
+      } else {
+        setSbPlayer(null);
+        setSbBalance(0);
+        setSbTransactions([]);
+        setSbGameRecords([]);
+        setSbClaimedMissions([]);
+        setSbUnlockedAchievements([]);
+      }
+    });
+
+    return () => {
+      sub.subscription.unsubscribe();
+    };
+  }, [refreshPublicSupabase, hydrateSupabaseUser]);
+
+  const localPlayer = useMemo(
+    () => players.find((p) => p.id === activePlayerId) ?? null,
+    [players, activePlayerId]
+  );
+
+  const currentPlayer = sbPlayer ?? localPlayer;
+
+  const balance = useMemo(() => {
+    if (sbPlayer) return sbBalance;
+    void balanceTick;
+    return localPlayer ? walletService.getBalance(localPlayer.id) : 0;
+  }, [sbPlayer, sbBalance, localPlayer, balanceTick]);
+
+  const transactions = useMemo(() => {
+    if (sbPlayer) return sbTransactions;
+    void balanceTick;
+    return localPlayer ? walletService.getTransactions(localPlayer.id) : [];
+  }, [sbPlayer, sbTransactions, localPlayer, balanceTick]);
+
+  const allTransactions = useMemo(() => {
+    if (sbPlayer) return sbTransactions;
+    void balanceTick;
+    return walletService.getAllTransactions();
+  }, [sbPlayer, sbTransactions, balanceTick]);
+
+  const playerRecords = useMemo(() => {
+    if (sbPlayer) return sbGameRecords;
+    return localPlayer
+      ? gameRecords
+          .filter((r) => r.playerId === localPlayer.id)
+          .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      : [];
+  }, [sbPlayer, sbGameRecords, gameRecords, localPlayer]);
+
+  const missions = useMemo(
+    () => [...(sbMissions ?? INITIAL_MISSIONS), ...customMissions],
+    [sbMissions, customMissions]
+  );
+
+  const claimedMissions = useMemo(() => {
+    if (sbPlayer) return sbClaimedMissions;
+    return localPlayer ? claimedMissionsMap[localPlayer.id] ?? [] : [];
+  }, [sbPlayer, sbClaimedMissions, claimedMissionsMap, localPlayer]);
+
+  const unlockedAchievements = useMemo(() => {
+    if (sbPlayer) return sbUnlockedAchievements;
+    return localPlayer ? unlockedAchievementsMap[localPlayer.id] ?? [] : [];
+  }, [sbPlayer, sbUnlockedAchievements, unlockedAchievementsMap, localPlayer]);
+
+  const completedLogicChallenges = useMemo(
+    () => (currentPlayer ? logicDoneMap[currentPlayer.id] ?? [] : []),
+    [logicDoneMap, currentPlayer]
+  );
+
+  const hireOrFireStats: HireOrFireStats = useMemo(() => {
+    if (sbPlayer) return sbHireOrFire;
+    if (!localPlayer) return { wins: 0, losses: 0, bestScore: 0 };
+    return hireOrFireMap[localPlayer.id] ?? { wins: 0, losses: 0, bestScore: 0 };
+  }, [sbPlayer, sbHireOrFire, hireOrFireMap, localPlayer]);
+
   const unlockBouncer = useCallback(() => {
     try {
       sessionStorage.setItem('casinoverse_bouncer_cleared', 'true');
@@ -203,7 +383,10 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setBouncerCleared(true);
     setMascotMood('happy');
     setMascotMessage('Security cleared! Welcome inside CASINOVERSE.');
-  }, []);
+    if (sbPlayer) {
+      supabaseDataService.recordBouncer(true, false).catch(() => {});
+    }
+  }, [sbPlayer]);
 
   const lockBouncer = useCallback(() => {
     try {
@@ -213,58 +396,6 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     setBouncerCleared(false);
   }, []);
-
-  const currentPlayer = useMemo(
-    () => players.find((p) => p.id === activePlayerId) ?? null,
-    [players, activePlayerId]
-  );
-
-  const balance = useMemo(() => {
-    void balanceTick;
-    return currentPlayer ? walletService.getBalance(currentPlayer.id) : 0;
-  }, [currentPlayer, balanceTick]);
-
-  const transactions = useMemo(() => {
-    void balanceTick;
-    return currentPlayer ? walletService.getTransactions(currentPlayer.id) : [];
-  }, [currentPlayer, balanceTick]);
-
-  const allTransactions = useMemo(() => {
-    void balanceTick;
-    return walletService.getAllTransactions();
-  }, [balanceTick]);
-
-  const playerRecords = useMemo(
-    () =>
-      currentPlayer
-        ? gameRecords
-            .filter((r) => r.playerId === currentPlayer.id)
-            .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
-        : [],
-    [gameRecords, currentPlayer]
-  );
-
-  const missions = useMemo(() => [...INITIAL_MISSIONS, ...customMissions], [customMissions]);
-
-  const claimedMissions = useMemo(
-    () => (currentPlayer ? claimedMissionsMap[currentPlayer.id] ?? [] : []),
-    [claimedMissionsMap, currentPlayer]
-  );
-
-  const unlockedAchievements = useMemo(
-    () => (currentPlayer ? unlockedAchievementsMap[currentPlayer.id] ?? [] : []),
-    [unlockedAchievementsMap, currentPlayer]
-  );
-
-  const completedLogicChallenges = useMemo(
-    () => (currentPlayer ? logicDoneMap[currentPlayer.id] ?? [] : []),
-    [logicDoneMap, currentPlayer]
-  );
-
-  const hireOrFireStats: HireOrFireStats = useMemo(() => {
-    if (!currentPlayer) return { wins: 0, losses: 0, bestScore: 0 };
-    return hireOrFireMap[currentPlayer.id] ?? { wins: 0, losses: 0, bestScore: 0 };
-  }, [hireOrFireMap, currentPlayer]);
 
   // Compute streaks from playerRecords (newest first)
   const { currentWinStreak, bestWinStreak } = useMemo(() => {
@@ -340,7 +471,7 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }, 15000);
   }, [triggerMascotMood]);
 
-  // Global Mood Swings listeners: mousemove, keydown, scroll + visibilitychange + Runaway Button integration
+  // Global Mood Swings listeners
   useEffect(() => {
     window.triggerMascotMood = triggerMascotMood;
 
@@ -393,6 +524,21 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const ach = ACHIEVEMENTS.find((a) => a.id === achId);
       if (!ach) return;
 
+      if (sbPlayer && sbPlayer.id === playerId) {
+        if (sbUnlockedAchievements.includes(achId)) return;
+        setSbUnlockedAchievements((prev) => [...prev, achId]);
+        setSbBalance((b) => b + ach.reward);
+        emitChipFly(ach.reward, 'gain', ach.title);
+        supabaseDataService.insertAchievementUnlock(playerId, achId).catch(() => {});
+        supabaseDataService
+          .creditChips(ach.reward, 'ACHIEVEMENT_REWARD', `Achievement Unlocked: ${ach.title}`, `ACH-${achId}`)
+          .then((res) => {
+            if (typeof res.balance === 'number') setSbBalance(res.balance);
+          })
+          .catch(() => {});
+        return;
+      }
+
       setUnlockedAchievementsMap((prev) => {
         const current = prev[playerId] ?? [];
         if (current.includes(achId)) return prev;
@@ -413,47 +559,101 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return updated;
       });
     },
-    [emitChipFly]
+    [sbPlayer, sbUnlockedAchievements, emitChipFly]
   );
 
-  // Sync achievements automatically when state changes
+  // Sync achievements automatically
   useEffect(() => {
     if (!currentPlayer) return;
     const pid = currentPlayer.id;
-    const currentUnlocked = unlockedAchievementsMap[pid] ?? [];
+    const currentUnlocked = sbPlayer ? sbUnlockedAchievements : unlockedAchievementsMap[pid] ?? [];
 
     const hasWin = playerRecords.some((r) => r.outcome === 'WIN');
     const hasSeven = playerRecords.some((r) => r.gameId === 'cyber-dice' && r.summary.includes('= 7'));
     const distinctGames = new Set(playerRecords.map((r) => r.gameId)).size;
 
-    if (hasWin && !currentUnlocked.includes('ach-first-win')) {
-      unlockAchievement(pid, 'ach-first-win');
-    }
-    if (hasSeven && !currentUnlocked.includes('ach-lucky-seven')) {
-      unlockAchievement(pid, 'ach-lucky-seven');
-    }
-    if (bestWinStreak >= 3 && !currentUnlocked.includes('ach-winning-streak')) {
+    if (hasWin && !currentUnlocked.includes('ach-first-win')) unlockAchievement(pid, 'ach-first-win');
+    if (hasSeven && !currentUnlocked.includes('ach-lucky-seven')) unlockAchievement(pid, 'ach-lucky-seven');
+    if (bestWinStreak >= 3 && !currentUnlocked.includes('ach-winning-streak'))
       unlockAchievement(pid, 'ach-winning-streak');
-    }
-    if (balance >= 2500 && !currentUnlocked.includes('ach-high-roller')) {
-      unlockAchievement(pid, 'ach-high-roller');
-    }
-    if (distinctGames >= 4 && !currentUnlocked.includes('ach-game-explorer')) {
+    if (balance >= 2500 && !currentUnlocked.includes('ach-high-roller')) unlockAchievement(pid, 'ach-high-roller');
+    if (distinctGames >= 4 && !currentUnlocked.includes('ach-game-explorer'))
       unlockAchievement(pid, 'ach-game-explorer');
-    }
-    if (currentPlayer.employeeOfTheMonth && !currentUnlocked.includes('ach-employee-month')) {
+    if (currentPlayer.employeeOfTheMonth && !currentUnlocked.includes('ach-employee-month'))
       unlockAchievement(pid, 'ach-employee-month');
-    }
-  }, [currentPlayer, playerRecords, bestWinStreak, balance, unlockedAchievementsMap, unlockAchievement]);
+  }, [
+    currentPlayer,
+    sbPlayer,
+    sbUnlockedAchievements,
+    playerRecords,
+    bestWinStreak,
+    balance,
+    unlockedAchievementsMap,
+    unlockAchievement,
+  ]);
 
   const registerPlayer = useCallback(
-    (input: RegisterInput) => {
+    async (input: RegisterInput): Promise<AuthResult> => {
       const trimmedUser = input.username.trim();
       const trimmedEmail = input.email.trim().toLowerCase();
-      if (!input.fullName.trim() || !trimmedUser || !trimmedEmail || !input.department.trim() || input.password.length < 4) {
-        return { ok: false, error: 'Please complete all fields (password at least 4 characters).' };
+      if (
+        !input.fullName.trim() ||
+        !trimmedUser ||
+        !trimmedEmail ||
+        !input.department.trim() ||
+        input.password.length < 6
+      ) {
+        return { ok: false, error: 'Please complete all fields (password at least 6 characters).' };
       }
 
+      if (isSupabaseConfigured && supabase) {
+        const casinoId = generateCasinoId();
+        const { data, error } = await supabase.auth.signUp({
+          email: trimmedEmail,
+          password: input.password,
+          options: {
+            data: {
+              full_name: input.fullName.trim(),
+              username: trimmedUser,
+              department: input.department.trim(),
+              avatar_id: input.avatarId || 'ace-cyan',
+              casino_id: casinoId,
+            },
+          },
+        });
+
+        if (error) {
+          return { ok: false, error: error.message };
+        }
+
+        if (data.session && data.user) {
+          const prof = await hydrateSupabaseUser(data.user.id, {
+            email: trimmedEmail,
+            fullName: input.fullName.trim(),
+            username: trimmedUser,
+            department: input.department.trim(),
+            avatarId: input.avatarId || 'ace-cyan',
+            casinoId,
+          });
+          if (!prof) {
+            return {
+              ok: false,
+              error: 'Signed up, but database tables/policies need the latest supabase/schema.sql in Supabase SQL Editor.',
+            };
+          }
+          emitChipFly(adminConfig.startingChips, 'gain', 'Welcome Bonus');
+          triggerMascotMood('happy', `Welcome ${prof.fullName}! Your Supabase wallet is live.`);
+          return { ok: true };
+        }
+
+        return {
+          ok: true,
+          notice:
+            'Account created in Supabase Auth! Please confirm your email link (or disable Confirm Email in Supabase Auth Settings) and then sign in.',
+        };
+      }
+
+      // Local fallback mode
       const duplicate = players.find(
         (p) => p.username.toLowerCase() === trimmedUser.toLowerCase() || p.email.toLowerCase() === trimmedEmail
       );
@@ -468,7 +668,7 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         username: trimmedUser,
         email: trimmedEmail,
         department: input.department.trim(),
-        passwordHash: btoa(input.password), // Demo local encoding only
+        passwordHash: btoa(input.password),
         avatarId: input.avatarId || 'ace-cyan',
         createdAt: new Date().toISOString(),
         startingBonusClaimed: true,
@@ -489,12 +689,36 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       return { ok: true };
     },
-    [players, adminConfig.startingChips, emitChipFly, triggerMascotMood]
+    [players, adminConfig.startingChips, emitChipFly, triggerMascotMood, hydrateSupabaseUser]
   );
 
   const loginPlayer = useCallback(
-    (identifier: string, password: string) => {
+    async (identifier: string, password: string): Promise<AuthResult> => {
       const cleanId = identifier.trim().toLowerCase();
+
+      if (isSupabaseConfigured && supabase && cleanId.includes('@')) {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: cleanId,
+          password,
+        });
+        if (error) {
+          return { ok: false, error: error.message };
+        }
+        if (data.user) {
+          const md = (data.user.user_metadata || {}) as Record<string, string>;
+          await hydrateSupabaseUser(data.user.id, {
+            email: data.user.email,
+            fullName: md.full_name,
+            username: md.username,
+            department: md.department,
+            avatarId: md.avatar_id,
+            casinoId: md.casino_id,
+          });
+          triggerMascotMood('happy', 'Signed in with Supabase! Your live wallet is synced.');
+          return { ok: true };
+        }
+      }
+
       const found = players.find(
         (p) =>
           p.username.toLowerCase() === cleanId ||
@@ -502,7 +726,12 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           p.casinoId.toLowerCase() === cleanId
       );
       if (!found) {
-        return { ok: false, error: 'Account not found in local demo storage. Register first or use Demo Quick Login.' };
+        return {
+          ok: false,
+          error: isSupabaseConfigured
+            ? 'Please enter your registered email & password for Supabase login, or use Demo Quick Login.'
+            : 'Account not found in local demo storage. Register first or use Demo Quick Login.',
+        };
       }
       if (found.passwordHash !== btoa(password)) {
         return { ok: false, error: 'Incorrect password.' };
@@ -513,7 +742,7 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       triggerMascotMood('happy', `Welcome back, ${found.username}! Ready for the tables?`);
       return { ok: true };
     },
-    [players, triggerMascotMood]
+    [players, triggerMascotMood, hydrateSupabaseUser]
   );
 
   const loginDemoPlayer = useCallback(() => {
@@ -552,23 +781,60 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     triggerMascotMood('happy', 'Demo player ready with 1,000 virtual chips!');
   }, [players, adminConfig.startingChips, emitChipFly, triggerMascotMood]);
 
-  const logoutPlayer = useCallback(() => {
+  const logoutPlayer = useCallback(async () => {
+    if (isSupabaseConfigured && supabase && sbPlayer) {
+      await supabase.auth.signOut();
+      setSbPlayer(null);
+    }
     setActivePlayerId(null);
     storageService.remove(STORAGE_KEYS.ACTIVE_PLAYER_ID);
-  }, []);
+  }, [sbPlayer]);
 
   const deductWallet = useCallback(
     (amount: number, reason: string, opKey?: string) => {
       if (!currentPlayer) return { ok: false, error: 'Sign in to place virtual chips.' };
-      const res = walletService.deductChips(currentPlayer.id, amount, reason, opKey);
+      const safeAmount = Math.floor(amount);
+      if (safeAmount <= 0) return { ok: false, error: 'Entry amount must be positive.' };
+
+      if (sbPlayer) {
+        if (sbBalance < safeAmount) {
+          return { ok: false, error: `Insufficient virtual chips. You have ${sbBalance.toLocaleString()} chips.` };
+        }
+        const prev = sbBalance;
+        const next = prev - safeAmount;
+        setSbBalance(next);
+        const optimisticTx: WalletTransaction = {
+          id: `TX-${Date.now().toString(36).toUpperCase()}`,
+          playerId: sbPlayer.id,
+          type: 'GAME_ENTRY',
+          amount: -safeAmount,
+          previousBalance: prev,
+          newBalance: next,
+          reason,
+          timestamp: new Date().toISOString(),
+        };
+        setSbTransactions((t) => [optimisticTx, ...t]);
+        emitChipFly(safeAmount, 'spend', reason);
+
+        supabaseDataService
+          .deductChips(safeAmount, reason)
+          .then((res) => {
+            if (typeof res.balance === 'number') setSbBalance(res.balance);
+            refreshPublicSupabase();
+          })
+          .catch(() => {});
+        return { ok: true };
+      }
+
+      const res = walletService.deductChips(currentPlayer.id, safeAmount, reason, opKey);
       if (res.success) {
         setBalanceTick((t) => t + 1);
-        emitChipFly(amount, 'spend', reason);
+        emitChipFly(safeAmount, 'spend', reason);
         return { ok: true };
       }
       return { ok: false, error: res.error };
     },
-    [currentPlayer, emitChipFly]
+    [currentPlayer, sbPlayer, sbBalance, emitChipFly, refreshPublicSupabase]
   );
 
   const creditWallet = useCallback(
@@ -579,15 +845,45 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       uniqueClaimId?: string
     ) => {
       if (!currentPlayer) return { ok: false, error: 'Sign in first.' };
-      const res = walletService.creditChips(currentPlayer.id, amount, type, reason, uniqueClaimId);
+      const safeAmount = Math.floor(amount);
+      if (safeAmount <= 0) return { ok: false, error: 'Credit amount must be positive.' };
+
+      if (sbPlayer) {
+        const prev = sbBalance;
+        const next = prev + safeAmount;
+        setSbBalance(next);
+        const optimisticTx: WalletTransaction = {
+          id: `TX-${Date.now().toString(36).toUpperCase()}`,
+          playerId: sbPlayer.id,
+          type,
+          amount: safeAmount,
+          previousBalance: prev,
+          newBalance: next,
+          reason,
+          timestamp: new Date().toISOString(),
+        };
+        setSbTransactions((t) => [optimisticTx, ...t]);
+        emitChipFly(safeAmount, 'gain', reason);
+
+        supabaseDataService
+          .creditChips(safeAmount, type, reason, uniqueClaimId)
+          .then((res) => {
+            if (typeof res.balance === 'number') setSbBalance(res.balance);
+            refreshPublicSupabase();
+          })
+          .catch(() => {});
+        return { ok: true };
+      }
+
+      const res = walletService.creditChips(currentPlayer.id, safeAmount, type, reason, uniqueClaimId);
       if (res.success) {
         setBalanceTick((t) => t + 1);
-        emitChipFly(amount, 'gain', reason);
+        emitChipFly(safeAmount, 'gain', reason);
         return { ok: true };
       }
       return { ok: false, error: res.error };
     },
-    [currentPlayer, emitChipFly]
+    [currentPlayer, sbPlayer, sbBalance, emitChipFly, refreshPublicSupabase]
   );
 
   const recordGameOutcome = useCallback(
@@ -599,11 +895,20 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         playerId: currentPlayer.id,
         timestamp: new Date().toISOString(),
       };
-      setGameRecords((prev) => {
-        const next = [newRec, ...prev];
-        storageService.set(STORAGE_KEYS.GAME_RECORDS, next);
-        return next;
-      });
+
+      if (sbPlayer) {
+        setSbGameRecords((prev) => [newRec, ...prev]);
+        supabaseDataService
+          .insertGameRecord(sbPlayer.id, record)
+          .then(() => refreshPublicSupabase())
+          .catch(() => {});
+      } else {
+        setGameRecords((prev) => {
+          const next = [newRec, ...prev];
+          storageService.set(STORAGE_KEYS.GAME_RECORDS, next);
+          return next;
+        });
+      }
 
       setHypeFeed((prev) => [
         {
@@ -620,7 +925,7 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         triggerMascotMood('happy', `Nice play in ${record.gameName}! +${record.payout} chips!`);
       }
     },
-    [currentPlayer, triggerMascotMood]
+    [currentPlayer, sbPlayer, triggerMascotMood, refreshPublicSupabase]
   );
 
   const claimMission = useCallback(
@@ -631,6 +936,14 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!mission || !progress) return { ok: false, error: 'Mission not found.' };
       if (!progress.completed) return { ok: false, error: 'Mission objectives are not complete yet.' };
       if (progress.claimed) return { ok: false, error: 'Mission reward already claimed.' };
+
+      if (sbPlayer) {
+        setSbClaimedMissions((prev) => [...prev, missionId]);
+        creditWallet(mission.reward, 'MISSION_REWARD', `Bounty Mission: ${mission.title}`, `MIS-${mission.id}`);
+        supabaseDataService.insertMissionClaim(sbPlayer.id, missionId).catch(() => {});
+        triggerMascotMood('happy', `Mission claimed! +${mission.reward} chips secured.`);
+        return { ok: true };
+      }
 
       const res = walletService.creditChips(
         currentPlayer.id,
@@ -652,7 +965,7 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       triggerMascotMood('happy', `Mission claimed! +${mission.reward} chips secured.`);
       return { ok: true };
     },
-    [currentPlayer, missions, missionProgressList, emitChipFly, triggerMascotMood]
+    [currentPlayer, sbPlayer, missions, missionProgressList, creditWallet, emitChipFly, triggerMascotMood]
   );
 
   const completeLogicChallenge = useCallback(
@@ -661,14 +974,8 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const alreadyDone = (logicDoneMap[currentPlayer.id] ?? []).includes(challengeId);
       if (alreadyDone) return { ok: false, error: 'You already solved this Comeback Logic Challenge.' };
 
-      const res = walletService.creditChips(
-        currentPlayer.id,
-        reward,
-        'MISSION_REWARD',
-        `Comeback Logic Challenge: ${title}`,
-        `LOGIC-${challengeId}`
-      );
-      if (!res.success) return { ok: false, error: res.error };
+      const res = creditWallet(reward, 'MISSION_REWARD', `Comeback Logic Challenge: ${title}`, `LOGIC-${challengeId}`);
+      if (!res.ok) return res;
 
       setLogicDoneMap((prev) => {
         const current = prev[currentPlayer.id] ?? [];
@@ -676,11 +983,9 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         storageService.set(STORAGE_KEYS.LOGIC_CHALLENGES_DONE, updated);
         return updated;
       });
-      setBalanceTick((t) => t + 1);
-      emitChipFly(reward, 'gain', title);
       return { ok: true };
     },
-    [currentPlayer, logicDoneMap, emitChipFly]
+    [currentPlayer, logicDoneMap, creditWallet]
   );
 
   const joinTable = useCallback(
@@ -782,23 +1087,15 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const winnerName = playerWon ? currentPlayer.fullName : duel.opponentName === 'You' ? duel.challengerName : duel.opponentName;
 
       if (playerWon) {
-        walletService.creditChips(
-          currentPlayer.id,
+        creditWallet(
           duel.wager,
           'CHALLENGE_REWARD',
-          `Friend Duel Victory vs ${winnerName === currentPlayer.fullName ? (duel.opponentName === 'You' ? duel.challengerName : duel.opponentName) : ''}`,
+          `Friend Duel Victory vs ${duel.opponentName === 'You' ? duel.challengerName : duel.opponentName}`,
           `DUEL-${duel.id}`
         );
-        emitChipFly(duel.wager, 'gain', 'Duel Victory');
       } else {
-        walletService.deductChips(
-          currentPlayer.id,
-          Math.min(duel.wager, walletService.getBalance(currentPlayer.id)),
-          `Friend Duel Stake (${duel.gameId})`
-        );
-        emitChipFly(duel.wager, 'spend', 'Duel Wager');
+        deductWallet(Math.min(duel.wager, balance), `Friend Duel Stake (${duel.gameId})`);
       }
-      setBalanceTick((t) => t + 1);
 
       setDuels((prev) => {
         const next = prev.map((d) =>
@@ -815,13 +1112,30 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return next;
       });
     },
-    [currentPlayer, duels, emitChipFly]
+    [currentPlayer, duels, balance, creditWallet, deductWallet]
   );
 
   const recordHireOrFireResult = useCallback(
     (won: boolean, score: number) => {
       if (!currentPlayer) return;
       const pid = currentPlayer.id;
+
+      if (sbPlayer) {
+        setSbHireOrFire((prev) => ({
+          wins: prev.wins + (won ? 1 : 0),
+          losses: prev.losses + (won ? 0 : 1),
+          bestScore: Math.max(prev.bestScore, score),
+          lastPlayedAt: new Date().toISOString(),
+        }));
+        if (won) {
+          setSbPlayer((prev) => (prev ? { ...prev, ceoOutfitUnlocked: true, employeeOfTheMonth: true } : prev));
+          triggerMascotMood('happy', 'YOU ARE HIRED! Employee of the Month & CEO Outfit unlocked!');
+        } else {
+          triggerMascotMood('bored', 'Mr. Ledger passed this time. Ready for a rematch?');
+        }
+        supabaseDataService.recordHireOrFire(won, score).catch(() => {});
+        return;
+      }
 
       setHireOrFireMap((prev) => {
         const current = prev[pid] ?? { wins: 0, losses: 0, bestScore: 0 };
@@ -851,7 +1165,7 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         triggerMascotMood('bored', 'Mr. Ledger passed this time. Ready for a rematch?');
       }
     },
-    [currentPlayer, triggerMascotMood]
+    [currentPlayer, sbPlayer, triggerMascotMood]
   );
 
   const updateAdminConfig = useCallback((partial: Partial<AdminConfig>) => {
@@ -869,7 +1183,14 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return {
           ...t,
           status,
-          currentPlayers: occupancy !== undefined ? Math.min(t.maxPlayers, Math.max(0, occupancy)) : status === 'FULL' ? t.maxPlayers : status === 'AVAILABLE' ? Math.min(3, t.maxPlayers - 1) : t.currentPlayers,
+          currentPlayers:
+            occupancy !== undefined
+              ? Math.min(t.maxPlayers, Math.max(0, occupancy))
+              : status === 'FULL'
+              ? t.maxPlayers
+              : status === 'AVAILABLE'
+              ? Math.min(3, t.maxPlayers - 1)
+              : t.currentPlayers,
         };
       });
       storageService.set(STORAGE_KEYS.TABLE_OCCUPANCY, next);
@@ -903,23 +1224,41 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const leaderboardEntries = useMemo(() => {
     void balanceTick;
-    const realEntries = players.map((p) => {
-      const recs = gameRecords.filter((r) => r.playerId === p.id);
-      return {
-        id: p.id,
-        casinoId: p.casinoId,
-        name: p.fullName,
-        username: p.username,
-        department: p.department,
-        avatarId: p.avatarId,
-        chips: walletService.getBalance(p.id),
-        wins: recs.filter((r) => r.outcome === 'WIN').length,
-        gamesPlayed: recs.length,
-        isCurrentUser: currentPlayer?.id === p.id,
-        isDemo: false,
-        rankChange: 0,
-      };
-    });
+
+    const sbRows = (sbLeaderboard ?? []).map((row) => ({
+      id: row.id,
+      casinoId: row.casino_id,
+      name: row.full_name,
+      username: row.username,
+      department: row.department,
+      avatarId: row.avatar_id,
+      chips: row.id === sbPlayer?.id ? sbBalance : row.virtual_balance,
+      wins: row.wins,
+      gamesPlayed: row.games_played,
+      isCurrentUser: sbPlayer?.id === row.id,
+      isDemo: false,
+      rankChange: 0,
+    }));
+
+    const localEntries = players
+      .filter((p) => !sbRows.some((s) => s.id === p.id))
+      .map((p) => {
+        const recs = gameRecords.filter((r) => r.playerId === p.id);
+        return {
+          id: p.id,
+          casinoId: p.casinoId,
+          name: p.fullName,
+          username: p.username,
+          department: p.department,
+          avatarId: p.avatarId,
+          chips: walletService.getBalance(p.id),
+          wins: recs.filter((r) => r.outcome === 'WIN').length,
+          gamesPlayed: recs.length,
+          isCurrentUser: !sbPlayer && currentPlayer?.id === p.id,
+          isDemo: false,
+          rankChange: 0,
+        };
+      });
 
     const demoEntries = DEMO_COMPETITORS.map((d, idx) => ({
       id: d.id,
@@ -936,8 +1275,8 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       rankChange: d.previousRank - (idx + 1),
     }));
 
-    return [...realEntries, ...demoEntries].sort((a, b) => b.chips - a.chips);
-  }, [players, gameRecords, currentPlayer, balanceTick]);
+    return [...sbRows, ...localEntries, ...demoEntries].sort((a, b) => b.chips - a.chips);
+  }, [sbLeaderboard, sbPlayer, sbBalance, players, gameRecords, currentPlayer, balanceTick]);
 
   const currentPlayerRank = useMemo(() => {
     if (!currentPlayer) return 0;
@@ -968,6 +1307,9 @@ export const CasinoProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     mascotMessage,
     inactivitySecondsLeft,
     chipFlyEvents,
+    storageMode,
+    isLiveSupabaseSession,
+    supabaseSchemaWarning,
     registerPlayer,
     loginPlayer,
     loginDemoPlayer,
