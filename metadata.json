@@ -1,0 +1,6 @@
+{
+  "name": "CASINOVERSE",
+  "description": "The Ultimate Virtual Casino Arena — A 3D college fest gaming platform with virtual play money, interactive games, bounty missions, and organizer challenges.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
